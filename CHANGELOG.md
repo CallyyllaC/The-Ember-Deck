@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The LED strip no longer goes dark for good after a single failed BlinkStick write. The BlinkStick Pro rejects a request that arrives while it is still busy (less than about 1 ms after a frame, or within about 5 ms of a mode change). After any such rejection, Will-o'-Wisp reconnected, set the mode again and sent the next frame at once, which was rejected every time: the strip stayed dark, and the error log filled with "BlinkStick frame write failed … it may have been removed" every second until a restart. Writes now keep at least 4 ms apart, wait 50 ms after a mode change, only change the mode when the stick is not already in LED mode (it is stored in EEPROM), and retry one rejected frame after 50 ms before reconnecting.
+
 ## v3.0 — 14 November 2026
 
 ### Added

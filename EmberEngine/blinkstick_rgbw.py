@@ -3,11 +3,29 @@
 - Assumes: BlinkStick Pro driving a single RGBW strip on channel 0
 - Strip LEDs use GRBW order on the wire
 - Internally we work in (R, G, B, W)
+
+Write timing: the BlinkStick Pro is a low-speed USB device whose firmware
+stalls (EPIPE) any request that arrives while it is still busy. Measured on the
+Deck: a frame sent less than ~1 ms after the previous one, or within 5 ms of a
+mode change (the mode is stored in EEPROM), is rejected; 20 ms later always
+works. The library then immediately re-reads the serial number while the device
+is still busy, fails again and reports the stick as removed. Every write here
+therefore keeps a small gap, waits after a mode change, and retries one failed
+frame after a pause before giving up.
 """
 
 import time
 from typing import Tuple, Optional
 from blinkstick import blinkstick
+
+# BlinkStick Pro mode 2: individually addressable WS2812-style LEDs.
+ADDRESSABLE_MODE = 2
+# Minimum time between two USB writes (frames at 50 FPS are 20 ms apart).
+MIN_WRITE_GAP_S = 0.004
+# Settle time after a mode change before the next write.
+MODE_SETTLE_S = 0.05
+# Pause before the single retry of a rejected frame.
+WRITE_RETRY_DELAY_S = 0.05
 
 
 class BlinkstickProRGBW:
@@ -49,6 +67,8 @@ class BlinkstickProRGBW:
 
         self._dev: Optional[blinkstick.BlinkStick] = None
         self._last_frame_time = time.monotonic()
+        # When the device may next be written to without being stalled.
+        self._ready_at = 0.0
 
     # -------------------------------------------------
     # Internal helpers
@@ -79,6 +99,46 @@ class BlinkstickProRGBW:
             raise RuntimeError("BlinkstickProRGBW not connected. Call connect() first.")
         return self._dev
 
+    def _wait_until_ready(self) -> None:
+        """Sleep until the device has had time to finish its previous request."""
+        remaining = self._ready_at - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def _write(self, frame: list[int]) -> None:
+        """Send one frame, retrying once after a pause if the device stalls it.
+
+        A single stall is normal for this hardware and must not tear down the
+        connection; a second consecutive failure is raised to the caller.
+        """
+        dev = self._ensure_dev()
+        self._wait_until_ready()
+        try:
+            dev.set_led_data(self.data_channel, frame)
+        except Exception:
+            time.sleep(WRITE_RETRY_DELAY_S)
+            dev.set_led_data(self.data_channel, frame)
+        finally:
+            self._ready_at = time.monotonic() + MIN_WRITE_GAP_S
+
+    def _ensure_addressable_mode(self, dev: blinkstick.BlinkStick) -> None:
+        """Put the stick in addressable mode, only if it is not already there.
+
+        Setting the mode rewrites EEPROM, which keeps the device busy for a few
+        milliseconds, so it is skipped when unnecessary and followed by a pause
+        when done. Devices without mode support are ignored.
+        """
+        try:
+            if dev.get_mode() == ADDRESSABLE_MODE:
+                return
+        except Exception:
+            pass  # unknown mode: set it anyway
+        try:
+            dev.set_mode(ADDRESSABLE_MODE)
+        except Exception:
+            pass
+        self._ready_at = time.monotonic() + MODE_SETTLE_S
+
     # -------------------------------------------------
     # Public API
     # -------------------------------------------------
@@ -92,19 +152,9 @@ class BlinkstickProRGBW:
             return False
 
         self._dev = dev
-        
-        # Try to put it into individually-addressable mode (ignore if not supported)
-        try:
-            self._dev.set_mode(2)
-        except Exception:
-            pass
-
-        # Make sure everything starts off
-        #try:
-        #    self.clear()
-        #    self.show()
-        #except Exception:
-        #    pass
+        # Finding the device just read its serial number; give it a moment.
+        self._ready_at = time.monotonic() + MIN_WRITE_GAP_S
+        self._ensure_addressable_mode(dev)
         return True
 
     def set_brightness(self, value: float) -> None:
@@ -151,7 +201,7 @@ class BlinkstickProRGBW:
         """
         Push the current local buffer to the strip as GRBW via the configured channel.
         """
-        dev = self._ensure_dev()
+        self._ensure_dev()
         scale = self._effective_brightness()
 
         frame: list[int] = []
@@ -168,7 +218,7 @@ class BlinkstickProRGBW:
             frame.append(b)
             frame.append(w)
 
-        dev.set_led_data(self.data_channel, frame)
+        self._write(frame)
         self._last_frame_time = time.monotonic()
 
     def wait_for_next_frame(self) -> None:
@@ -192,8 +242,7 @@ class BlinkstickProRGBW:
         """
         self.clear()
         if self._dev is not None:
-            frame = [0] * (self.led_count * 4)
-            self._dev.set_led_data(self.data_channel, frame)
+            self._write([0] * (self.led_count * 4))
         self._last_frame_time = time.monotonic()
 
     def close(self) -> None:

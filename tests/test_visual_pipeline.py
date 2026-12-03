@@ -23,6 +23,7 @@ aurora = import_engine_module("aurora")
 foxfire = import_engine_module("foxfire")
 echo = import_engine_module("echo")
 willo_wisp = import_engine_module("willo_wisp")
+blinkstick_rgbw = import_engine_module("blinkstick_rgbw")
 artwork_palette = import_engine_module("artwork_palette")
 runtime_config = import_engine_module("runtime_config")
 
@@ -284,6 +285,109 @@ class WilloWispTests(unittest.TestCase):
         bus.values.update({"/leds/main/led_count": 24, "/leds/main/fps": 50.0})
         with capture_whisper():
             self.assertEqual(willo_wisp.wait_for_led_config("willo_wisp", lambda: False), (24, 50.0))
+
+
+class _Clock:
+    """Fake monotonic clock: sleeping advances it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += max(0.0, seconds)
+
+
+class _BusyBlinkStick:
+    """Behaves like the Deck's BlinkStick Pro: a write that arrives while the
+    previous request is still being processed is stalled (measured on the Pi:
+    ~1 ms after a frame, over 5 ms after a mode change, which rewrites EEPROM)."""
+
+    FRAME_BUSY_S = 0.001
+    MODE_BUSY_S = 0.010
+
+    def __init__(self, clock, mode=0):
+        self.clock = clock
+        self.mode = mode
+        self.busy_until = 0.0
+        self.frames = []
+        self.mode_writes = 0
+        self.stalls = 0
+        self.fail_next = 0
+
+    def _request(self, busy_s):
+        if self.clock.now < self.busy_until or self.fail_next:
+            self.fail_next = max(0, self.fail_next - 1)
+            self.stalls += 1
+            raise OSError("[Errno 32] Pipe error")
+        self.busy_until = self.clock.now + busy_s
+
+    def get_mode(self):
+        return self.mode
+
+    def set_mode(self, mode):
+        self._request(self.MODE_BUSY_S)
+        self.mode = mode
+        self.mode_writes += 1
+
+    def set_led_data(self, channel, data):
+        self._request(self.FRAME_BUSY_S)
+        self.frames.append(list(data))
+
+
+class BlinkstickWriteTimingTests(unittest.TestCase):
+    def strip_with(self, device):
+        clock = device.clock
+        for name in ("monotonic", "sleep"):
+            patcher = mock.patch.object(blinkstick_rgbw.time, name, getattr(clock, name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        finder = mock.patch.object(blinkstick_rgbw, "blinkstick", mock.Mock(find_first=lambda: device))
+        finder.start()
+        self.addCleanup(finder.stop)
+        strip = blinkstick_rgbw.BlinkstickProRGBW(led_count=2, usb_ma_budget=1e9)
+        self.assertTrue(strip.connect())
+        return strip
+
+    def test_first_frame_after_a_mode_change_waits_for_the_device(self):
+        # The fault seen on the Deck: reconnect set the mode and wrote a frame
+        # straight away, which was stalled every time, forever.
+        device = _BusyBlinkStick(_Clock(), mode=0)
+        strip = self.strip_with(device)
+        strip.show()
+        self.assertEqual(device.mode, 2)
+        self.assertEqual(device.stalls, 0)
+        self.assertEqual(len(device.frames), 1)
+
+    def test_mode_is_not_rewritten_when_already_addressable(self):
+        device = _BusyBlinkStick(_Clock(), mode=2)
+        self.strip_with(device)
+        self.assertEqual(device.mode_writes, 0)
+
+    def test_back_to_back_frames_are_spaced(self):
+        device = _BusyBlinkStick(_Clock(), mode=2)
+        strip = self.strip_with(device)
+        for _ in range(5):
+            strip.show()
+        self.assertEqual((len(device.frames), device.stalls), (5, 0))
+
+    def test_one_stalled_frame_is_retried_without_reconnecting(self):
+        device = _BusyBlinkStick(_Clock(), mode=2)
+        strip = self.strip_with(device)
+        device.fail_next = 1
+        strip.show()
+        self.assertEqual((len(device.frames), device.stalls), (1, 1))
+
+    def test_a_frame_that_fails_twice_is_raised_for_the_reconnect_path(self):
+        device = _BusyBlinkStick(_Clock(), mode=2)
+        strip = self.strip_with(device)
+        device.fail_next = 2
+        with self.assertRaises(OSError):
+            strip.show()
+        strip.show()  # the next frame, after the gap, goes through
+        self.assertEqual(len(device.frames), 1)
 
 
 # --------------------------------------------------------------------------- Aurora and palettes
